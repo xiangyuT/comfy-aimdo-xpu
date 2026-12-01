@@ -43,7 +43,7 @@ def main():
         implementation="xpu", simple_vram_headroom=64 * MIB
     )
     assert control.init_devices([device_index])
-    from comfy_aimdo.model_vbar import ModelVBAR
+    from comfy_aimdo.model_vbar import ModelVBAR, inference_memory_budget
 
     try:
         assert control.empty_xpu_allocator_cache(wait=True)
@@ -84,7 +84,16 @@ def main():
             del activation
             activation = None
             torch.xpu.empty_cache()
+            torch.xpu.reset_peak_memory_stats(device)
+            control.init(simple_vram_headroom=64 * MIB)
             active_vbar.prioritize()
+            assert _resident(lower_vbar) == before_lower
+            # Now establish a real forecast deficit independently of the old
+            # allocation hint. The forecast itself makes no device allocation.
+            with inference_memory_budget(total, [device]):
+                active_vbar.prioritize()
+                torch.xpu.synchronize()
+                active_vbar.prioritize()
 
             after_lower = _resident(lower_vbar)
             after_active = _resident(active_vbar)

@@ -483,7 +483,7 @@ static CUresult vbar_map_new_page(ModelVBAR *mv, size_t page_nr) {
         } else {
             /* The physical allocation still exists even though it is not
              * mapped. Account it once and retry this handle on a later fault. */
-            total_vram_usage += VBAR_PAGE_SIZE;
+            aimdo_add_vram_usage(VBAR_PAGE_SIZE);
         }
         return err;
     }
@@ -495,19 +495,19 @@ static CUresult vbar_map_new_page(ModelVBAR *mv, size_t page_nr) {
             if (CHECK_CU_ERROR(cuMemRelease(rp->handle))) {
                 rp->handle = 0;
             } else {
-                total_vram_usage += VBAR_PAGE_SIZE;
+                aimdo_add_vram_usage(VBAR_PAGE_SIZE);
             }
         } else {
             /* The mapping may still exist but its access contract is unknown.
              * Retain both VA and handle permanently rather than guessing. */
             rp->retire_unknown = 1;
-            total_vram_usage += VBAR_PAGE_SIZE;
+            aimdo_add_vram_usage(VBAR_PAGE_SIZE);
         }
         return err;
     }
 
     rp->mapped = VBAR_MAPPING_MAPPED;
-    total_vram_usage += VBAR_PAGE_SIZE;
+    aimdo_add_vram_usage(VBAR_PAGE_SIZE);
     return CUDA_SUCCESS;
 }
 #endif
@@ -559,7 +559,7 @@ static inline int mod1(ModelVBAR *mv, size_t page_nr, bool do_free, bool do_unpi
             rp->evicting = 0;
             return false;
         }
-        total_vram_usage -= VBAR_PAGE_SIZE;
+        aimdo_add_vram_usage(-VBAR_PAGE_SIZE);
         rp->handle = 0;
         rp->mapped = VBAR_MAPPING_UNMAPPED;
         rp->evicting = 0;
@@ -569,7 +569,7 @@ static inline int mod1(ModelVBAR *mv, size_t page_nr, bool do_free, bool do_unpi
         CHECK_CU(cuMemUnmap(vaddr, VBAR_PAGE_SIZE));
         unmap_workaround(vaddr, VBAR_PAGE_SIZE);
         CHECK_CU(cuMemRelease(rp->handle));
-        total_vram_usage -= VBAR_PAGE_SIZE;
+        aimdo_add_vram_usage(-VBAR_PAGE_SIZE);
         rp->handle = 0;
         mv->resident_count--;
 #endif
@@ -649,14 +649,13 @@ bool vbars_free_for_allocator(ssize_t size) {
  * Level Zero virtual memory from that callback's stack.  Deficits describe a
  * target shortage, rather than independent allocations, so keep the maximum
  * instead of adding concurrent requests. */
-void vbars_request_reclaim(ssize_t size) {
-    volatile LONG64 *requested;
+static void vbars_publish_reclaim(int64_t *pending, ssize_t size) {
+    volatile LONG64 *requested = (volatile LONG64 *)pending;
     LONG64 current;
 
-    if (!g_devctx || size <= 0) {
+    if (size <= 0) {
         return;
     }
-    requested = (volatile LONG64 *)&vbar_reclaim_requested;
     current = InterlockedCompareExchange64(requested, 0, 0);
     while (current < (LONG64)size) {
         LONG64 observed =
@@ -669,35 +668,16 @@ void vbars_request_reclaim(ssize_t size) {
     }
 }
 
-static ssize_t vbars_take_reclaim_request(void) {
-    return g_devctx
-        ? (ssize_t)InterlockedExchange64(
-              (volatile LONG64 *)&vbar_reclaim_requested, 0)
-        : 0;
+void vbars_request_reclaim(ssize_t size) {
+    if (g_devctx) {
+        vbars_publish_reclaim(&g_devctx->_vbar_reclaim_floor, size);
+    }
 }
 
-static size_t vbars_reclaim_at_owner_boundary(ssize_t live_deficit) {
-    ssize_t requested;
-
-    /* Reference-safe mode consumes deferred pressure only at the explicit
-     * model-switch boundary in vbars_prepare_allocation().  A per-weight fault
-     * must not turn the kill switch into a hidden queue synchronize/unmap. */
-    if (!vbar_async_reclaim_enabled()) {
-        return live_deficit > 0
-            ? VBAR_GET_PAGE_NR_UP((size_t)live_deficit) : 0;
+void vbars_request_pressure_recheck(ssize_t size) {
+    if (g_devctx) {
+        vbars_publish_reclaim(&g_devctx->_vbar_reclaim_advisory, size);
     }
-    requested = vbars_take_reclaim_request();
-
-    if (requested > 0) {
-        log(DEBUG,
-            "%s: deferred=%zu MB live=%zu MB\n", __func__,
-            (size_t)requested / M,
-            live_deficit > 0 ? (size_t)live_deficit / M : 0);
-    }
-    if (requested > live_deficit) {
-        live_deficit = requested;
-    }
-    return vbars_free_retired(live_deficit);
 }
 
 #define VBAR_EVICTION_BATCH_PAGES 64
@@ -1029,6 +1009,46 @@ size_t vbars_free_retired(ssize_t size) {
     return vbars_free_retired_except(size, NULL);
 }
 
+static void vbars_reclaim_at_owner_boundary(size_t growth, ModelVBAR *preserved,
+                                            bool async) {
+    /* Take each maximum before sampling. Publishers racing this boundary
+     * either contribute to this decision or leave work for the next one. */
+    ssize_t advisory = (ssize_t)InterlockedExchange64(
+        (volatile LONG64 *)&g_devctx->_vbar_reclaim_advisory, 0);
+    ssize_t floor = (ssize_t)InterlockedExchange64(
+        (volatile LONG64 *)&g_devctx->_vbar_reclaim_floor, 0);
+    const char *method;
+    const char *sample_status;
+    bool fresh_budget;
+    ssize_t live = aimdo_xpu_wddm_live_deficit(
+        advisory > 0, &method, &sample_status, &fresh_budget);
+    ssize_t planned = (ssize_t)budget_with_growth(live, growth);
+    ssize_t target = (ssize_t)deferred_vbar_reclaim_target(
+        planned, advisory, floor, fresh_budget);
+    size_t remaining_pages = 0;
+
+    if (target > 0) {
+        remaining_pages = async
+            ? vbars_free_retired_except(target, preserved)
+            : vbars_free_synchronized_except(target, preserved);
+    }
+    if (advisory > 0 || floor > 0) {
+        ssize_t previous_target = MAX(planned, MAX(advisory, floor));
+        size_t target_pages = VBAR_GET_PAGE_NR_UP((size_t)target);
+
+        log(DEBUG,
+            "AIMDO XPU deferred VBAR reclaim tick_ms=%llu device=%d boundary=%s mode=%s "
+            "advisory=%zd floor=%zd sample=%s budget=%s live=%zd "
+            "growth=%zu planned=%zd previous_target=%zd target=%zd "
+            "released_pages=%zu remaining_pages=%zu\n",
+            (ull)GetTickCount64(), g_devctx->_device_id,
+            preserved ? "prioritize" : "fault",
+            async ? "async" : "reference", advisory, floor, sample_status,
+            method, live, growth, planned, previous_target, target,
+            target_pages - remaining_pages, remaining_pages);
+    }
+}
+
 /* Pressure/OOM recovery follows the same rule as a caching allocator cache
  * flush: once a real shortage exists, release every block whose recorded
  * consumers have completed.  Unlike vbars_free_retired(), this is not an
@@ -1279,33 +1299,19 @@ void vbars_reset_watermark_limits(void *devctx) {
 
 SHARED_EXPORT
 void vbars_prepare_allocation(void *devctx, void *vbar, uint64_t size) {
-    ssize_t reclaim;
-
     set_devctx((AimdoContext *)devctx);
     /*
      * Windows cannot evict from the Level Zero allocation callback because
      * doing so waits re-entrantly on the same SYCL queue.  Its model-boundary
-     * reclaim is therefore only a prediction based on native allocator
-     * history.  It may discard lower-priority models, but it must not discard
-     * pages from the active model on the strength of that prediction alone.
-     * A later vbar_fault() still applies exact live pressure to every VBAR.
+     * reclaim combines live pressure with the upcoming model's estimated
+     * growth while preserving that model. A later vbar_fault() can apply
+     * live pressure to every eligible VBAR.
      */
-    reclaim = budget_deficit((size_t)size);
 #if defined(AIMDO_XPU) && (defined(_WIN32) || defined(_WIN64))
-    {
-        ssize_t requested = vbars_take_reclaim_request();
-
-        if (requested > reclaim) {
-            reclaim = requested;
-        }
-    }
-    if (vbar_async_reclaim_enabled()) {
-        (void)vbars_free_retired_except(reclaim, (ModelVBAR *)vbar);
-    } else {
-        (void)vbars_free_synchronized_except(reclaim, (ModelVBAR *)vbar);
-    }
+    vbars_reclaim_at_owner_boundary((size_t)size, (ModelVBAR *)vbar,
+                                    vbar_async_reclaim_enabled());
 #else
-    vbars_free_except(reclaim, (ModelVBAR *)vbar);
+    vbars_free_except(budget_deficit((size_t)size), (ModelVBAR *)vbar);
 #endif
 }
 
@@ -1501,7 +1507,7 @@ static int vbar_fault_locked(void *devctx, void *vbar, uint64_t offset,
                 ssize_t shortfall =
                     (ssize_t)(total_vram_usage +
                               (page_end - page_nr) * VBAR_PAGE_SIZE) +
-                    (ssize_t)simple_vram_headroom - (ssize_t)vram_capacity;
+                    (ssize_t)get_simple_vram_headroom() - (ssize_t)vram_capacity;
                 if (shortfall > 0) {
                     vbars_free_retired(shortfall);
                 }
@@ -1634,7 +1640,12 @@ int vbar_fault(void *devctx, void *vbar, uint64_t offset, uint64_t size,
 
     set_devctx((AimdoContext *)devctx);
 #if defined(AIMDO_XPU) && (defined(_WIN32) || defined(_WIN64))
-    (void)vbars_reclaim_at_owner_boundary(budget_deficit(0));
+    /* Reference mode keeps the request for the next explicit model switch. */
+    if (vbar_async_reclaim_enabled()) {
+        vbars_reclaim_at_owner_boundary(0, NULL, true);
+    } else {
+        (void)budget_deficit(0);
+    }
 #endif
     vbar_state_lock();
     result = vbar_fault_locked(devctx, vbar, offset, size, signature);

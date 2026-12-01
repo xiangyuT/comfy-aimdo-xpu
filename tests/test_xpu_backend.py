@@ -273,8 +273,21 @@ def test_worker_stream_file_fill_rebinds_unmap_queue():
     _destroy_vbar(vbar)
 
 
-def test_torch_allocator_pressure_preserves_active_vbar_priority():
-    from comfy_aimdo.model_vbar import ModelVBAR
+@pytest.mark.parametrize(
+    "stale_pressure",
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(
+                sys.platform != "win32",
+                reason="Windows defers ordinary allocator pressure",
+            ),
+        ),
+    ],
+)
+def test_torch_allocator_pressure_preserves_active_vbar_priority(stale_pressure):
+    from comfy_aimdo.model_vbar import ModelVBAR, inference_memory_budget
 
     device = torch.device("xpu", torch.xpu.current_device())
     assert control.empty_xpu_allocator_cache(wait=True)
@@ -299,37 +312,50 @@ def test_torch_allocator_pressure_preserves_active_vbar_priority():
     recorded = control.get_total_vram_usage()
     control.init(simple_vram_headroom=total - recorded - (32 << 20))
     stats_before = control.get_xpu_vmm_stats()
-    hook_before = control.get_xpu_ur_hook_stats() if _linux_native_hook() else None
+    hook_before = (
+        control.get_xpu_ur_hook_stats()
+        if _linux_native_hook() or sys.platform == "win32"
+        else None
+    )
 
     activation = torch.empty(64 << 20, dtype=torch.uint8, device=device)
     activation.fill_(23)
     torch.xpu.synchronize()
     assert activation[:4096].cpu().eq(23).all()
+    expected_lower = [1, 0]
+    expected_unmap = 32 << 20
     if sys.platform == "win32":
-        # The Level Zero callback only records native allocator growth on
-        # Windows. Pressure is applied at the next queue-safe model boundary,
-        # using peak native reservation as the next growth hint.
+        hook_after = control.get_xpu_ur_hook_stats()
+        assert hook_after["direct_pressure_calls"] > hook_before["direct_pressure_calls"] or (
+            hook_after["retry_eviction_calls"] > hook_before["retry_eviction_calls"]
+        )
+        assert hook_after["runtime_oom_calls"] == hook_before["runtime_oom_calls"]
         assert lower_vbar.get_residency() == [1, 1]
         assert active_vbar.get_residency() == [1, 1]
         del activation
         torch.xpu.empty_cache()
-        # The first non-blocking boundary closes the partial retirement batch.
-        # It must not pretend that the newly submitted marker is already done.
-        active_vbar.prioritize()
-        torch.xpu.synchronize()
-        # The next boundary observes the completed marker and commits reclaim.
-        active_vbar.prioritize()
+        torch.xpu.reset_peak_memory_stats(device)
+        control.init(simple_vram_headroom=64 << 20)
+        # Exercise a healthy budget with zero growth and the same budget with
+        # an explicit forecast that exceeds capacity. No allocation is made for
+        # the forecast. The first boundary can submit the retirement marker.
+        with inference_memory_budget(0 if stale_pressure else total, [device]):
+            active_vbar.prioritize()
+            torch.xpu.synchronize()
+            active_vbar.prioritize()
+        expected_lower = [1, 1] if stale_pressure else [0, 0]
+        expected_unmap = 0 if stale_pressure else 64 << 20
 
     # Both platforms may reclaim a lower-priority model. On Windows this is a
     # speculative model-boundary reclaim, so the active model itself must not
     # lose residency. Linux reaches the same result here from an exact live
     # allocator request while enough lower-priority residency is available.
-    assert lower_vbar.get_residency() == [1, 0]
+    assert lower_vbar.get_residency() == expected_lower
     assert active_vbar.get_residency() == [1, 1]
     assert active_vbar.get_watermark() == active_vbar.get_nr_pages()
     stats_after = control.get_xpu_vmm_stats()
-    assert stats_after["unmap_bytes"] - stats_before["unmap_bytes"] == 32 << 20
-    if hook_before is not None:
+    assert stats_after["unmap_bytes"] - stats_before["unmap_bytes"] == expected_unmap
+    if hook_before is not None and sys.platform != "win32":
         # Torch owns its native cache; physical USM growth is observed by the
         # UR hook rather than AIMDO's separate global allocator counters.
         hook_after = control.get_xpu_ur_hook_stats()
@@ -338,7 +364,7 @@ def test_torch_allocator_pressure_preserves_active_vbar_priority():
             stats_after["torch_allocator_physical_alloc_calls"]
             == stats_before["torch_allocator_physical_alloc_calls"]
         )
-    else:
+    elif sys.platform != "win32":
         assert (
             stats_after["torch_allocator_physical_alloc_calls"]
             > stats_before["torch_allocator_physical_alloc_calls"]

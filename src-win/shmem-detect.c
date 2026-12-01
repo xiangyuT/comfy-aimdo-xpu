@@ -75,6 +75,16 @@ bool aimdo_wddm_init(CUdevice dev)
 
                 if (SUCCEEDED(d_adapter->lpVtbl->QueryState(d_adapter, DXCoreAdapterState_AdapterMemoryBudget, sizeof(nodeSegmentGroup), &nodeSegmentGroup, sizeof(test_budget), &test_budget))) {
                     g_dxcore_adapter = d_adapter;
+#if defined(AIMDO_XPU)
+                    nodeSegmentGroup.segmentGroup = DXCoreSegmentGroup_NonLocal;
+                    if (SUCCEEDED(d_adapter->lpVtbl->QueryState(
+                            d_adapter, DXCoreAdapterState_AdapterMemoryBudget,
+                            sizeof(nodeSegmentGroup), &nodeSegmentGroup,
+                            sizeof(test_budget), &test_budget))) {
+                        wddm_nonlocal_usage_baseline = test_budget.currentUsage;
+                        g_devctx->_wddm_nonlocal_baseline_valid = true;
+                    }
+#endif
                     d_adapter->lpVtbl->GetProperty(d_adapter, DXCoreAdapterProperty_DriverDescription, sizeof(adapter_name), adapter_name);
                     adapter_name[sizeof(adapter_name) - 1] = '\0';
                     log(INFO,
@@ -120,13 +130,14 @@ bool aimdo_wddm_init(CUdevice dev)
                 (unsigned long)desc.AdapterLuid.LowPart);
 
 #if defined(AIMDO_XPU)
-            {
+            if (!g_devctx->_wddm_nonlocal_baseline_valid) {
                 DXGI_QUERY_VIDEO_MEMORY_INFO nonlocal_info;
                 if (SUCCEEDED(g_wddm_adapter->lpVtbl->QueryVideoMemoryInfo(
                         g_wddm_adapter, 0,
                         DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
                         &nonlocal_info))) {
                     wddm_nonlocal_usage_baseline = nonlocal_info.CurrentUsage;
+                    g_devctx->_wddm_nonlocal_baseline_valid = true;
                 }
             }
 #endif
@@ -167,42 +178,68 @@ fail:
 #define CUDA_BUDGET_HEADROOM (192 * 1024 * 1024)
 #define NVML_BUDGET_HEADROOM (512 * 1024 * 1024)
 
+#if defined(AIMDO_XPU)
+/* Protect the sampled values as one snapshot. Never hold this lock while
+ * querying the driver, waiting on queues or touching VBARs. */
+static SRWLOCK wddm_budget_lock = SRWLOCK_INIT;
+
 static bool wddm_trace_enabled(void)
 {
-    static int enabled = -1;
-    char value[2];
+    static volatile LONG enabled = -1;
+    LONG cached = InterlockedCompareExchange(&enabled, -1, -1);
 
-    if (enabled < 0) {
-        enabled = GetEnvironmentVariableA(
+    if (cached < 0) {
+        char value[2];
+        cached = GetEnvironmentVariableA(
             "AIMDO_XPU_WDDM_TRACE", value, sizeof(value)) > 0 &&
             value[0] == '1';
+        InterlockedExchange(&enabled, cached);
     }
-    return enabled != 0;
+    return cached != 0;
 }
+
+static uint64_t wddm_nonlocal_excess(uint64_t usage, uint64_t *baseline,
+                                     bool *baseline_valid)
+{
+    if (!*baseline_valid) {
+        *baseline = usage;
+        *baseline_valid = true;
+    }
+    return usage > *baseline ? usage - *baseline : 0;
+}
+#endif
 
 void aimdo_wddm_force_poll(void)
 {
+#if defined(AIMDO_XPU)
+    AcquireSRWLockExclusive(&wddm_budget_lock);
+#endif
     wddm_timestamp_last_check = 0;
+#if defined(AIMDO_XPU)
+    ReleaseSRWLockExclusive(&wddm_budget_lock);
+#endif
 }
 
-bool poll_budget_deficit(const char **prevailing_deficit_method)
+static bool sample_budget_deficit(uint64_t recorded_usage, ssize_t reserve,
+                                  uint64_t *nonlocal_baseline,
+                                  bool *nonlocal_baseline_valid,
+                                  ssize_t *sampled_deficit,
+                                  const char **prevailing_deficit_method)
 {
     DXGI_QUERY_VIDEO_MEMORY_INFO info;
-    DXGI_QUERY_VIDEO_MEMORY_INFO nonlocal_info;
-    uint64_t effective_usage = total_vram_usage;
+    uint64_t effective_usage = recorded_usage;
     uint64_t effective_budget = vram_capacity;
-    uint64_t nonlocal_excess = 0;
     size_t free_vram = 0, total_vram = 0;
     bool budget_queried = false;
     bool used_nvml = false;
-
-    uint64_t now = GET_TICK();
-
-    if (now - wddm_timestamp_last_check < 2000) {
-        return true;
-    }
-    wddm_timestamp_last_check = now;
-    total_vram_last_check = total_vram_usage;
+#if defined(AIMDO_XPU)
+    DXGI_QUERY_VIDEO_MEMORY_INFO nonlocal_info;
+    uint64_t nonlocal_excess = 0;
+    bool nonlocal_queried = false;
+#else
+    (void)nonlocal_baseline;
+    (void)nonlocal_baseline_valid;
+#endif
 
     *prevailing_deficit_method = "Physical Capacity (Fallback)";
 
@@ -211,7 +248,11 @@ bool poll_budget_deficit(const char **prevailing_deficit_method)
         DXCoreAdapterMemoryBudget budget = {0};
         nodeSegmentGroup.segmentGroup = DXCoreSegmentGroup_Local;
 
-        if (SUCCEEDED(g_dxcore_adapter->lpVtbl->QueryState(g_dxcore_adapter, DXCoreAdapterState_AdapterMemoryBudget, sizeof(nodeSegmentGroup), &nodeSegmentGroup, sizeof(budget), &budget))) {
+        if (SUCCEEDED(g_dxcore_adapter->lpVtbl->QueryState(g_dxcore_adapter, DXCoreAdapterState_AdapterMemoryBudget, sizeof(nodeSegmentGroup), &nodeSegmentGroup, sizeof(budget), &budget))
+#if defined(AIMDO_XPU)
+            && budget.budget > 0
+#endif
+        ) {
             effective_budget = budget.budget;
 #if defined(AIMDO_XPU)
             effective_usage = budget.currentUsage;
@@ -221,12 +262,10 @@ bool poll_budget_deficit(const char **prevailing_deficit_method)
                     g_dxcore_adapter, DXCoreAdapterState_AdapterMemoryBudget,
                     sizeof(nodeSegmentGroup), &nodeSegmentGroup,
                     sizeof(nonlocal_budget), &nonlocal_budget))) {
-                if (!wddm_nonlocal_usage_baseline) {
-                    wddm_nonlocal_usage_baseline = nonlocal_budget.currentUsage;
-                }
-                if (nonlocal_budget.currentUsage > wddm_nonlocal_usage_baseline) {
-                    nonlocal_excess = nonlocal_budget.currentUsage - wddm_nonlocal_usage_baseline;
-                }
+                nonlocal_queried = *nonlocal_baseline_valid;
+                nonlocal_excess = wddm_nonlocal_excess(
+                    nonlocal_budget.currentUsage, nonlocal_baseline,
+                    nonlocal_baseline_valid);
             }
 #endif
             *prevailing_deficit_method = "DXCore budget";
@@ -242,7 +281,11 @@ bool poll_budget_deficit(const char **prevailing_deficit_method)
     }
 
     if (!budget_queried && g_wddm_adapter) {
-        if (SUCCEEDED(g_wddm_adapter->lpVtbl->QueryVideoMemoryInfo(g_wddm_adapter, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) {
+        if (SUCCEEDED(g_wddm_adapter->lpVtbl->QueryVideoMemoryInfo(g_wddm_adapter, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))
+#if defined(AIMDO_XPU)
+            && info.Budget > 0
+#endif
+        ) {
             /*
              * CurrentUsage is WDDM's complete local-memory accounting for
              * this process. Unlike total_vram_usage it includes allocations
@@ -258,7 +301,7 @@ bool poll_budget_deficit(const char **prevailing_deficit_method)
             log(DEBUG,
                 "%s: WDDM budget=%zu MB usage=%zu MB recorded=%zu MB reservation=%zu MB available=%zu MB\n",
                 __func__, (size_t)(info.Budget / M), (size_t)(info.CurrentUsage / M),
-                (size_t)(total_vram_usage / M),
+                (size_t)(recorded_usage / M),
                 (size_t)(info.CurrentReservation / M),
                 (size_t)(info.AvailableForReservation / M));
 #if defined(AIMDO_XPU)
@@ -266,22 +309,18 @@ bool poll_budget_deficit(const char **prevailing_deficit_method)
                     g_wddm_adapter, 0,
                     DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
                     &nonlocal_info))) {
-                if (!wddm_nonlocal_usage_baseline) {
-                    wddm_nonlocal_usage_baseline = nonlocal_info.CurrentUsage;
-                }
-                if (nonlocal_info.CurrentUsage >
-                    wddm_nonlocal_usage_baseline) {
-                    nonlocal_excess = nonlocal_info.CurrentUsage -
-                                      wddm_nonlocal_usage_baseline;
-                }
+                nonlocal_queried = *nonlocal_baseline_valid;
+                nonlocal_excess = wddm_nonlocal_excess(
+                    nonlocal_info.CurrentUsage, nonlocal_baseline,
+                    nonlocal_baseline_valid);
                 if (wddm_trace_enabled()) {
                     log(INFO,
                         "AIMDO XPU WDDM local_budget=%zu local_usage=%zu nonlocal_budget=%zu nonlocal_usage=%zu nonlocal_baseline=%zu recorded=%zu\n",
                         (size_t)info.Budget, (size_t)info.CurrentUsage,
                         (size_t)nonlocal_info.Budget,
                         (size_t)nonlocal_info.CurrentUsage,
-                        (size_t)wddm_nonlocal_usage_baseline,
-                        (size_t)total_vram_usage);
+                        (size_t)*nonlocal_baseline,
+                        (size_t)recorded_usage);
                 }
             }
 #endif
@@ -304,23 +343,17 @@ bool poll_budget_deficit(const char **prevailing_deficit_method)
      * ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY because VBAR physical pages cannot
      * be demoted to make room.
      */
-    {
-        ssize_t wddm_headroom = (ssize_t)WDDM_BUDGET_HEADROOM;
-
-        if (simple_vram_headroom > wddm_headroom) {
-            wddm_headroom = (ssize_t)simple_vram_headroom;
-        }
-        deficit_sync = (ssize_t)effective_usage + wddm_headroom -
+    ssize_t wddm_headroom = MAX(reserve, (ssize_t)WDDM_BUDGET_HEADROOM);
+    *sampled_deficit = (ssize_t)effective_usage + wddm_headroom -
                        (ssize_t)effective_budget;
-    }
 #if defined(AIMDO_XPU)
     /* Runtime bookkeeping can move a small amount of memory into the
      * non-local segment without indicating device-memory fallback. Only
      * react once the excess clears the same 512 MiB safety margin used for
      * the local WDDM budget. */
     if (nonlocal_excess > WDDM_BUDGET_HEADROOM &&
-        (ssize_t)nonlocal_excess > deficit_sync) {
-        deficit_sync = (ssize_t)nonlocal_excess;
+        (ssize_t)nonlocal_excess > *sampled_deficit) {
+        *sampled_deficit = (ssize_t)nonlocal_excess;
         *prevailing_deficit_method = "WDDM non-local usage";
     }
 #endif
@@ -336,15 +369,115 @@ bool poll_budget_deficit(const char **prevailing_deficit_method)
             "%s: device memory free=%zu MB total=%zu MB deficit_cuda=%zd MB\n",
             __func__, free_vram / M, total_vram / M, deficit_cuda / (ssize_t)M);
 
-        if (deficit_cuda > deficit_sync) {
-            deficit_sync = deficit_cuda;
+        if (deficit_cuda > *sampled_deficit) {
+            *sampled_deficit = deficit_cuda;
             *prevailing_deficit_method = used_nvml ? "NVML (Windows)" : "cuMemGetInfo (Windows)";
         }
     }
 
     log(DEBUG, "%s: prevailing method %s\n", __func__, *prevailing_deficit_method);
+#if defined(AIMDO_XPU)
+    return budget_queried && effective_budget > 0 && nonlocal_queried;
+#else
+    return budget_queried;
+#endif
+}
+
+#if defined(AIMDO_XPU)
+ssize_t aimdo_xpu_wddm_live_deficit(bool force, const char **method,
+                                    const char **sample_status,
+                                    bool *fresh_budget)
+{
+    const ssize_t reserve = (ssize_t)get_simple_vram_headroom();
+    uint64_t now;
+    uint64_t generation = 0;
+    uint64_t recorded_usage;
+    uint64_t sampled_usage;
+    uint64_t nonlocal_baseline = 0;
+    bool nonlocal_baseline_valid = false;
+    ssize_t sampled_deficit;
+    const char *source;
+    const char *status = "cached";
+    bool reliable = false;
+
+    AcquireSRWLockExclusive(&wddm_budget_lock);
+    now = GET_TICK();
+    if (force || !wddm_timestamp_last_check ||
+        now - wddm_timestamp_last_check >= 2000) {
+        wddm_timestamp_last_check = now;
+        generation = ++g_devctx->_wddm_poll_generation;
+        nonlocal_baseline = wddm_nonlocal_usage_baseline;
+        nonlocal_baseline_valid = g_devctx->_wddm_nonlocal_baseline_valid;
+    }
+    source = g_devctx->_wddm_budget_method;
+    sampled_usage = total_vram_last_check;
+    sampled_deficit = deficit_sync;
+    ReleaseSRWLockExclusive(&wddm_budget_lock);
+
+    recorded_usage = total_vram_usage;
+    if (generation) {
+        sampled_usage = recorded_usage;
+        reliable = sample_budget_deficit(sampled_usage, reserve,
+                                         &nonlocal_baseline,
+                                         &nonlocal_baseline_valid,
+                                         &sampled_deficit, &source);
+        recorded_usage = total_vram_usage;
+        status = reliable ? "fresh" : "fallback";
+        if (recorded_usage != sampled_usage) {
+            reliable = false;
+            status = "usage_changed";
+        }
+        AcquireSRWLockExclusive(&wddm_budget_lock);
+        if (generation == g_devctx->_wddm_poll_generation) {
+            g_devctx->_wddm_budget_method = source;
+            total_vram_last_check = sampled_usage;
+            deficit_sync = sampled_deficit;
+            wddm_nonlocal_usage_baseline = nonlocal_baseline;
+            g_devctx->_wddm_nonlocal_baseline_valid = nonlocal_baseline_valid;
+        } else {
+            reliable = false;
+            status = "superseded";
+        }
+        ReleaseSRWLockExclusive(&wddm_budget_lock);
+    } else if (!source) {
+        source = "Physical Capacity (Fallback)";
+        status = "fallback";
+        sampled_usage = recorded_usage;
+        sampled_deficit = (ssize_t)recorded_usage +
+                          MAX(reserve, (ssize_t)WDDM_BUDGET_HEADROOM) -
+                          (ssize_t)vram_capacity;
+    }
+
+    ssize_t simple = (ssize_t)recorded_usage + reserve - (ssize_t)vram_capacity;
+    ssize_t sampled = sampled_deficit + (ssize_t)recorded_usage -
+                      (ssize_t)sampled_usage;
+    if (method) {
+        *method = simple > sampled ? "simple" : source;
+    }
+    if (sample_status) {
+        *sample_status = status;
+    }
+    if (fresh_budget) {
+        *fresh_budget = reliable;
+    }
+    return MAX(simple, sampled) + (ssize_t)extra_vram_headroom;
+}
+#else
+bool poll_budget_deficit(const char **prevailing_deficit_method)
+{
+    uint64_t now = GET_TICK();
+
+    if (now - wddm_timestamp_last_check < 2000) {
+        return true;
+    }
+    wddm_timestamp_last_check = now;
+    total_vram_last_check = total_vram_usage;
+    (void)sample_budget_deficit(total_vram_last_check, simple_vram_headroom,
+                                NULL, NULL, &deficit_sync,
+                                prevailing_deficit_method);
     return true;
 }
+#endif
 
 void aimdo_wddm_cleanup(void)
 {

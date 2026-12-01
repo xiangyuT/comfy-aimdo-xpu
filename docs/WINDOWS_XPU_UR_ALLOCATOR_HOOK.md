@@ -60,13 +60,26 @@ urUSMDeviceAlloc request
   -> sample deficit without waiting
   -> if Torch has reclaimable cached bytes, return one synthetic OOM
   -> PyTorch releases its cache and retries
-  -> reclaim only the residual deficit from unpinned VBAR pages
+  -> publish any residual budget deficit for the next VBAR owner boundary
   -> call the real Unified Runtime allocation
   -> account the physical segment
 ```
 
-For a direct non-PyTorch SYCL allocation, AIMDO may reclaim eligible VBAR
-pages but does not inject a synthetic failure into an unknown caller.
+For a direct non-PyTorch SYCL allocation, AIMDO publishes a budget hint and
+lets the allocation proceed without a synthetic failure.
+
+At the next asynchronous VBAR fault or model switch, AIMDO uses a fresh WDDM
+sample to recheck an ordinary budget hint. The model switch also accounts for
+the next model's estimated growth. If the budget has recovered, stale hints
+can be cleared without unmapping pages. When a fresh sample is unavailable,
+the previous hint remains the minimum reclaim target for that decision.
+Real allocation failures retain their retry floor even with a fresh healthy
+sample. The synchronized reference mode consumes requests at model switches.
+
+The `AIMDO XPU deferred VBAR reclaim` debug log reports the sample status,
+live deficit, estimated growth, old target at the same budget, chosen target,
+and actual pages released. A stage without VBAR faults or model switches can
+continue with a pending hint until the next owner boundary.
 
 The hook body must never wait on a SYCL queue and must not perform re-entrant
 driver memory management. Reclaim is best effort and limited to pages whose

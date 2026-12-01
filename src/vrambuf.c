@@ -168,7 +168,7 @@ bool vrambuf_destroy(void *arg) {
         CHECK_CU(cuMemRelease(buf->handles[i]));
     }
 
-    total_vram_usage -= buf->allocated;
+    aimdo_add_vram_usage(-(int64_t)buf->allocated);
 
 #if defined(__HIP_PLATFORM_AMD__) && defined(_WIN32)
     /* VRAM freed; keep the VA reservation and park it for reuse. */

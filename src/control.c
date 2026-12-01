@@ -62,12 +62,21 @@ void hostbuf_file_reader_cleanup(void);
 
 SHARED_EXPORT
 void set_simple_vram_headroom(int64_t bytes) {
+#if defined(AIMDO_XPU) && (defined(_WIN32) || defined(_WIN64))
+    InterlockedExchange64((volatile LONG64 *)&simple_vram_headroom, bytes);
+#else
     simple_vram_headroom = bytes;
+#endif
 }
 
 SHARED_EXPORT
 int64_t get_simple_vram_headroom(void) {
+#if defined(AIMDO_XPU) && (defined(_WIN32) || defined(_WIN64))
+    return InterlockedCompareExchange64(
+        (volatile LONG64 *)&simple_vram_headroom, 0, 0);
+#else
     return simple_vram_headroom;
+#endif
 }
 
 SHARED_EXPORT
@@ -134,6 +143,7 @@ void plat_cleanup() {
     aimdo_cuda_runtime_cleanup();
 }
 
+#if !defined(AIMDO_XPU) || (!defined(_WIN32) && !defined(_WIN64))
 bool cuda_budget_deficit(const char **prevailing_deficit_method) {
     uint64_t now = GET_TICK();
     size_t free_vram = 0;
@@ -180,6 +190,7 @@ bool cuda_budget_deficit(const char **prevailing_deficit_method) {
     log(DEBUG, "%s: prevailing method %s\n", __func__, *prevailing_deficit_method);
     return true;
 }
+#endif
 
 SHARED_EXPORT
 void aimdo_analyze(void *devctx) {
