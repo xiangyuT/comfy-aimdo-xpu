@@ -171,8 +171,8 @@ def test_windows_budget_refresh_queries_outside_snapshot_lock():
     sample = refresh.index("sample_budget_deficit(")
     next_lock = refresh.index("AcquireSRWLockExclusive", search_start)
     assert search_start < sample < next_lock
-    assert "generation == g_devctx->_wddm_poll_generation" in refresh
-    assert "budget_queried && effective_budget > 0 && nonlocal_queried" in source
+    assert "generation < g_devctx->_wddm_published_generation" in refresh
+    assert "budget_queried && nonlocal_queried && nonlocal_baseline_available" in source
 
 
 def test_windows_model_boundary_applies_deferred_native_pressure():

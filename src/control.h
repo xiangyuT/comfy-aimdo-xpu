@@ -41,7 +41,9 @@ typedef struct AimdoContext {
     int64_t _vbar_reclaim_advisory;
     int64_t _vbar_reclaim_floor;
     uint64_t _wddm_poll_generation;
+    uint64_t _wddm_published_generation;
     const char *_wddm_budget_method;
+    bool _wddm_budget_reliable;
     bool _wddm_nonlocal_baseline_valid;
 #endif
     uint64_t _total_vram_last_check;

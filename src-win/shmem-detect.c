@@ -235,6 +235,7 @@ static bool sample_budget_deficit(uint64_t recorded_usage, ssize_t reserve,
 #if defined(AIMDO_XPU)
     DXGI_QUERY_VIDEO_MEMORY_INFO nonlocal_info;
     uint64_t nonlocal_excess = 0;
+    const bool nonlocal_baseline_available = *nonlocal_baseline_valid;
     bool nonlocal_queried = false;
 #else
     (void)nonlocal_baseline;
@@ -262,7 +263,7 @@ static bool sample_budget_deficit(uint64_t recorded_usage, ssize_t reserve,
                     g_dxcore_adapter, DXCoreAdapterState_AdapterMemoryBudget,
                     sizeof(nodeSegmentGroup), &nodeSegmentGroup,
                     sizeof(nonlocal_budget), &nonlocal_budget))) {
-                nonlocal_queried = *nonlocal_baseline_valid;
+                nonlocal_queried = true;
                 nonlocal_excess = wddm_nonlocal_excess(
                     nonlocal_budget.currentUsage, nonlocal_baseline,
                     nonlocal_baseline_valid);
@@ -280,36 +281,24 @@ static bool sample_budget_deficit(uint64_t recorded_usage, ssize_t reserve,
         }
     }
 
-    if (!budget_queried && g_wddm_adapter) {
+    bool need_dxgi = !budget_queried;
+#if defined(AIMDO_XPU)
+    need_dxgi = need_dxgi || !nonlocal_queried;
+#endif
+    if (g_wddm_adapter && need_dxgi) {
         if (SUCCEEDED(g_wddm_adapter->lpVtbl->QueryVideoMemoryInfo(g_wddm_adapter, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))
 #if defined(AIMDO_XPU)
             && info.Budget > 0
 #endif
         ) {
-            /*
-             * CurrentUsage is WDDM's complete local-memory accounting for
-             * this process. Unlike total_vram_usage it includes allocations
-             * made directly by SYCL, oneDNN, the driver, and other libraries
-             * that do not pass through AIMDO. Use it as the sampled baseline;
-             * budget_deficit() applies AIMDO's recorded usage delta until the
-             * next rate-limited DXGI query.
-             */
-            effective_usage = info.CurrentUsage;
-            effective_budget = info.Budget;
-            *prevailing_deficit_method = "WDDM budget";
-            budget_queried = true;
-            log(DEBUG,
-                "%s: WDDM budget=%zu MB usage=%zu MB recorded=%zu MB reservation=%zu MB available=%zu MB\n",
-                __func__, (size_t)(info.Budget / M), (size_t)(info.CurrentUsage / M),
-                (size_t)(recorded_usage / M),
-                (size_t)(info.CurrentReservation / M),
-                (size_t)(info.AvailableForReservation / M));
+            bool use_dxgi_local = !budget_queried;
 #if defined(AIMDO_XPU)
             if (SUCCEEDED(g_wddm_adapter->lpVtbl->QueryVideoMemoryInfo(
                     g_wddm_adapter, 0,
                     DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
                     &nonlocal_info))) {
-                nonlocal_queried = *nonlocal_baseline_valid;
+                nonlocal_queried = true;
+                use_dxgi_local = true;
                 nonlocal_excess = wddm_nonlocal_excess(
                     nonlocal_info.CurrentUsage, nonlocal_baseline,
                     nonlocal_baseline_valid);
@@ -324,8 +313,22 @@ static bool sample_budget_deficit(uint64_t recorded_usage, ssize_t reserve,
                 }
             }
 #endif
+            /* Keep a valid DXCore Local sample if DXGI is also incomplete.
+             * DXGI CurrentUsage includes allocations outside AIMDO's ledger. */
+            if (use_dxgi_local) {
+                effective_usage = info.CurrentUsage;
+                effective_budget = info.Budget;
+                *prevailing_deficit_method = "WDDM budget";
+                budget_queried = true;
+                log(DEBUG,
+                    "%s: WDDM budget=%zu MB usage=%zu MB recorded=%zu MB reservation=%zu MB available=%zu MB\n",
+                    __func__, (size_t)(info.Budget / M), (size_t)(info.CurrentUsage / M),
+                    (size_t)(recorded_usage / M),
+                    (size_t)(info.CurrentReservation / M),
+                    (size_t)(info.AvailableForReservation / M));
+            }
         } else {
-            log(WARNING, "comfy-aimdo WDDM VRAM query failed. Using physical capacity as fallback\n");
+            log(WARNING, "comfy-aimdo DXGI VRAM query failed\n");
         }
     }
 
@@ -377,7 +380,7 @@ static bool sample_budget_deficit(uint64_t recorded_usage, ssize_t reserve,
 
     log(DEBUG, "%s: prevailing method %s\n", __func__, *prevailing_deficit_method);
 #if defined(AIMDO_XPU)
-    return budget_queried && effective_budget > 0 && nonlocal_queried;
+    return budget_queried && nonlocal_queried && nonlocal_baseline_available;
 #else
     return budget_queried;
 #endif
@@ -392,11 +395,8 @@ ssize_t aimdo_xpu_wddm_live_deficit(bool force, const char **method,
     uint64_t now;
     uint64_t generation = 0;
     uint64_t recorded_usage;
-    uint64_t sampled_usage;
-    uint64_t nonlocal_baseline = 0;
-    bool nonlocal_baseline_valid = false;
-    ssize_t sampled_deficit;
-    const char *source;
+    ssize_t uncertain_deficit = 0;
+    const char *uncertain_method = NULL;
     const char *status = "cached";
     bool reliable = false;
 
@@ -406,51 +406,69 @@ ssize_t aimdo_xpu_wddm_live_deficit(bool force, const char **method,
         now - wddm_timestamp_last_check >= 2000) {
         wddm_timestamp_last_check = now;
         generation = ++g_devctx->_wddm_poll_generation;
-        nonlocal_baseline = wddm_nonlocal_usage_baseline;
-        nonlocal_baseline_valid = g_devctx->_wddm_nonlocal_baseline_valid;
-    }
-    source = g_devctx->_wddm_budget_method;
-    sampled_usage = total_vram_last_check;
-    sampled_deficit = deficit_sync;
-    ReleaseSRWLockExclusive(&wddm_budget_lock);
+        const uint64_t sampled_usage = total_vram_usage;
+        uint64_t nonlocal_baseline = wddm_nonlocal_usage_baseline;
+        bool nonlocal_baseline_valid = g_devctx->_wddm_nonlocal_baseline_valid;
+        ssize_t sampled_deficit;
+        const char *sampled_method;
 
-    recorded_usage = total_vram_usage;
-    if (generation) {
-        sampled_usage = recorded_usage;
-        reliable = sample_budget_deficit(sampled_usage, reserve,
-                                         &nonlocal_baseline,
-                                         &nonlocal_baseline_valid,
-                                         &sampled_deficit, &source);
-        recorded_usage = total_vram_usage;
-        status = reliable ? "fresh" : "fallback";
-        if (recorded_usage != sampled_usage) {
-            reliable = false;
-            status = "usage_changed";
-        }
+        ReleaseSRWLockExclusive(&wddm_budget_lock);
+        bool sample_reliable = sample_budget_deficit(
+            sampled_usage, reserve, &nonlocal_baseline, &nonlocal_baseline_valid,
+            &sampled_deficit, &sampled_method);
         AcquireSRWLockExclusive(&wddm_budget_lock);
-        if (generation == g_devctx->_wddm_poll_generation) {
-            g_devctx->_wddm_budget_method = source;
+        recorded_usage = total_vram_usage;
+
+        if (generation < g_devctx->_wddm_published_generation) {
+            /* Use the newer published snapshot for this decision as well. */
+            status = "superseded";
+            reliable = g_devctx->_wddm_budget_reliable;
+        } else if (recorded_usage != sampled_usage) {
+            /* WDDM may already reflect this release. Keep the raw deficit
+             * without subtracting the release again. Refresh on the next
+             * call before pairing a sample with an AIMDO ledger baseline. */
+            status = "usage_changed";
+            uncertain_deficit = sampled_deficit +
+                (recorded_usage > sampled_usage
+                    ? (ssize_t)(recorded_usage - sampled_usage) : 0);
+            uncertain_method = sampled_method;
+            if (generation == g_devctx->_wddm_poll_generation) {
+                wddm_timestamp_last_check = 0;
+            }
+        } else {
+            status = sample_reliable ? "fresh" : "fallback";
+            reliable = sample_reliable;
+            g_devctx->_wddm_published_generation = generation;
+            g_devctx->_wddm_budget_method = sampled_method;
+            g_devctx->_wddm_budget_reliable = sample_reliable;
             total_vram_last_check = sampled_usage;
             deficit_sync = sampled_deficit;
             wddm_nonlocal_usage_baseline = nonlocal_baseline;
             g_devctx->_wddm_nonlocal_baseline_valid = nonlocal_baseline_valid;
-        } else {
-            reliable = false;
-            status = "superseded";
         }
-        ReleaseSRWLockExclusive(&wddm_budget_lock);
-    } else if (!source) {
-        source = "Physical Capacity (Fallback)";
-        status = "fallback";
-        sampled_usage = recorded_usage;
-        sampled_deficit = (ssize_t)recorded_usage +
-                          MAX(reserve, (ssize_t)WDDM_BUDGET_HEADROOM) -
-                          (ssize_t)vram_capacity;
+    } else {
+        recorded_usage = total_vram_usage;
     }
 
+    const char *source = g_devctx->_wddm_budget_method;
+    ssize_t sampled = deficit_sync + (ssize_t)recorded_usage -
+                      (ssize_t)total_vram_last_check;
+    ReleaseSRWLockExclusive(&wddm_budget_lock);
+
+    if (!source) {
+        source = "Physical Capacity (Fallback)";
+        sampled = (ssize_t)recorded_usage +
+                  MAX(reserve, (ssize_t)WDDM_BUDGET_HEADROOM) -
+                  (ssize_t)vram_capacity;
+        if (!generation) {
+            status = "fallback";
+        }
+    }
+    if (uncertain_method && uncertain_deficit > sampled) {
+        source = uncertain_method;
+        sampled = uncertain_deficit;
+    }
     ssize_t simple = (ssize_t)recorded_usage + reserve - (ssize_t)vram_capacity;
-    ssize_t sampled = sampled_deficit + (ssize_t)recorded_usage -
-                      (ssize_t)sampled_usage;
     if (method) {
         *method = simple > sampled ? "simple" : source;
     }
