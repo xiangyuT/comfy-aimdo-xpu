@@ -61,6 +61,9 @@ void aimdo_wddm_force_poll(void);
 ssize_t aimdo_xpu_wddm_live_deficit(bool force, const char **method,
                                     const char **sample_status,
                                     bool *fresh_budget);
+ssize_t aimdo_xpu_owner_live_deficit(bool advisory, const char **method,
+                                     const char **sample_status,
+                                     bool *fresh_budget);
 SHARED_EXPORT
 int64_t get_simple_vram_headroom(void);
 #else
@@ -96,8 +99,37 @@ static inline uint64_t aimdo_recorded_vram_usage(void) {
     return (uint64_t)InterlockedCompareExchange64(
         (volatile LONG64 *)&g_devctx->_total_vram_usage, 0, 0);
 }
+static inline void aimdo_subtract_vram_usage(uint64_t bytes, bool saturate) {
+    volatile LONG64 *usage = (volatile LONG64 *)&g_devctx->_total_vram_usage;
+
+    if (!bytes) {
+        return;
+    }
+    InterlockedIncrement64(&g_devctx->_releases_started);
+    if (saturate) {
+        uint64_t current = aimdo_recorded_vram_usage();
+
+        for (;;) {
+            uint64_t remaining = bytes < current ? current - bytes : 0;
+            uint64_t observed = (uint64_t)InterlockedCompareExchange64(
+                usage, (LONG64)remaining, (LONG64)current);
+
+            if (observed == current) {
+                break;
+            }
+            current = observed;
+        }
+    } else {
+        InterlockedAdd64(usage, (LONG64)(0 - bytes));
+    }
+    InterlockedIncrement64(&g_devctx->_releases_finished);
+}
 static inline void aimdo_add_vram_usage(int64_t delta) {
-    InterlockedAdd64((volatile LONG64 *)&g_devctx->_total_vram_usage, delta);
+    if (delta < 0) {
+        aimdo_subtract_vram_usage(0 - (uint64_t)delta, false);
+    } else {
+        InterlockedAdd64((volatile LONG64 *)&g_devctx->_total_vram_usage, delta);
+    }
 }
 #define total_vram_usage (aimdo_recorded_vram_usage())
 #else

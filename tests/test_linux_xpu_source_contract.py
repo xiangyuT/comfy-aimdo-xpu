@@ -53,6 +53,7 @@ def test_graph_stubs_preserve_windows_fallback_without_shadowing_linux_core(tmp_
         "typedef long long LONG64;\n"
         "LONG64 InterlockedAdd64(volatile LONG64 *, LONG64);\n"
         "LONG64 InterlockedCompareExchange64(volatile LONG64 *, LONG64, LONG64);\n"
+        "LONG64 InterlockedIncrement64(volatile LONG64 *);\n"
     )
     command = [compiler, "-std=c11", "-DAIMDO_XPU", "-ffunction-sections", "-fdata-sections",
                "-I" + str(tmp_path), "-I" + str(root / "src")]

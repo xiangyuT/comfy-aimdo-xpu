@@ -154,7 +154,7 @@ def test_windows_owner_boundary_consumes_deferred_reclaim():
     boundary = boundary.split("\n}\n", 1)[0]
     assert boundary.count("InterlockedExchange64(") == 2
     assert boundary.rindex("InterlockedExchange64(") < boundary.index(
-        "aimdo_xpu_wddm_live_deficit("
+        "aimdo_xpu_owner_live_deficit("
     )
     assert "advisory > 0, &method, &sample_status, &fresh_budget" in boundary
     assert "vbars_free_synchronized_except(target, preserved)" in boundary
@@ -165,7 +165,7 @@ def test_windows_budget_refresh_queries_outside_snapshot_lock():
     source = (
         Path(__file__).resolve().parents[1] / "src-win" / "shmem-detect.c"
     ).read_text(encoding="utf-8")
-    refresh = source.split("ssize_t aimdo_xpu_wddm_live_deficit", 1)[1]
+    refresh = source.split("static ssize_t wddm_live_deficit_once", 1)[1]
     refresh = refresh.split("\n}\n", 1)[0]
     search_start = refresh.index("ReleaseSRWLockExclusive")
     sample = refresh.index("sample_budget_deficit(")

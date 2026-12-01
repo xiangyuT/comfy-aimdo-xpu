@@ -1020,7 +1020,7 @@ static void vbars_reclaim_at_owner_boundary(size_t growth, ModelVBAR *preserved,
     const char *method;
     const char *sample_status;
     bool fresh_budget;
-    ssize_t live = aimdo_xpu_wddm_live_deficit(
+    ssize_t live = aimdo_xpu_owner_live_deficit(
         advisory > 0, &method, &sample_status, &fresh_budget);
     ssize_t planned = (ssize_t)budget_with_growth(live, growth);
     ssize_t target = (ssize_t)deferred_vbar_reclaim_target(

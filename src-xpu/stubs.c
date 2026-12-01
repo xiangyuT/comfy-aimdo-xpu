@@ -135,18 +135,7 @@ bool aimdo_xpu_account_allocation(int device, int64_t delta) {
     } else {
         uint64_t released = 0 - (uint64_t)delta;
 #if defined(_WIN32) || defined(_WIN64)
-        uint64_t current = total_vram_usage;
-        for (;;) {
-            uint64_t remaining = released < current ? current - released : 0;
-            uint64_t observed = (uint64_t)InterlockedCompareExchange64(
-                (volatile LONG64 *)&g_devctx->_total_vram_usage,
-                (LONG64)remaining, (LONG64)current);
-
-            if (observed == current) {
-                break;
-            }
-            current = observed;
-        }
+        aimdo_subtract_vram_usage(released, true);
 #else
         total_vram_usage = released < total_vram_usage
             ? total_vram_usage - released

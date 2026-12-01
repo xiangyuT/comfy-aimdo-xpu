@@ -89,6 +89,7 @@ static void reset(void) {
     device._vram_capacity = 16 * 1024 * MIB;
     device._total_vram_usage = 1024 * MIB;
     device._wddm_nonlocal_baseline_valid = true;
+    dxcore_vtable.QueryState = fake_dxcore_query;
     g_dxcore_adapter = &dxcore_adapter;
     g_wddm_adapter = &dxgi_adapter;
     cuMemGetInfo = fake_memory_info;
@@ -166,10 +167,110 @@ static void test_incomplete_dxcore_tries_dxgi(void) {
     assert(deferred_vbar_reclaim_target(deficit, 288 * MIB, 0, fresh) == 288 * MIB);
 }
 
+static bool replace_released_bytes;
+static bool change_every_read;
+
+static HRESULT STDMETHODCALLTYPE query_during_accounting(
+    IDXCoreAdapter *adapter, DXCoreAdapterState state, size_t input_size,
+    const void *input, size_t output_size, void *output) {
+    const DXCoreAdapterMemoryBudgetNodeSegmentGroup *segment = input;
+    if (segment->segmentGroup != DXCoreSegmentGroup_Local) {
+        return fake_dxcore_query(adapter, state, input_size, input, output_size, output);
+    }
+
+    const int64_t delta = (replace_released_bytes ? -128 : 128) * MIB;
+    aimdo_add_vram_usage(delta);
+    dxcore_usage += (uint64_t)delta;
+    HRESULT result = fake_dxcore_query(adapter, state, input_size, input, output_size, output);
+    if (replace_released_bytes) {
+        aimdo_add_vram_usage(-delta);
+        dxcore_usage -= (uint64_t)delta;
+    }
+    if (!change_every_read) {
+        dxcore_vtable.QueryState = fake_dxcore_query;
+    }
+    return result;
+}
+
+static void script_accounting_during_query(bool replace, bool repeat) {
+    replace_released_bytes = replace;
+    change_every_read = repeat;
+    dxcore_vtable.QueryState = query_during_accounting;
+}
+
+static void test_owner_rechecks_changed_accounting(bool replace) {
+    const char *status;
+    bool fresh;
+
+    reset();
+    script_accounting_during_query(replace, false);
+    dxcore_usage = (replace ? 1600 : 1472) * MIB;
+    ssize_t live = aimdo_xpu_owner_live_deficit(true, NULL, &status, &fresh);
+    assert(deferred_vbar_reclaim_target(live, 32 * MIB, 0, fresh) == 64 * MIB);
+    assert(fresh && dxcore_local_queries == 2);
+    assert(aimdo_xpu_wddm_live_deficit(false, NULL, &status, NULL) == 64 * MIB);
+    assert(strcmp(status, "cached") == 0);
+}
+
+static void test_only_advisory_owner_retries_once(void) {
+    const char *status;
+    bool fresh;
+
+    reset();
+    aimdo_xpu_owner_live_deficit(true, NULL, &status, &fresh);
+    assert(fresh && dxcore_local_queries == 1);
+
+    reset();
+    script_accounting_during_query(true, true);
+    ssize_t live = aimdo_xpu_owner_live_deficit(true, NULL, &status, &fresh);
+    assert(!fresh && dxcore_local_queries == 2);
+    assert(strcmp(status, "usage_changed") == 0);
+    assert(device._wddm_published_generation == 0);
+    assert(deferred_vbar_reclaim_target(live, 32 * MIB, 96 * MIB, fresh) == 96 * MIB);
+
+    reset();
+    script_accounting_during_query(true, true);
+    aimdo_xpu_owner_live_deficit(false, NULL, &status, &fresh);
+    assert(!fresh && dxcore_local_queries == 1);
+
+    reset();
+    script_accounting_during_query(true, true);
+    aimdo_xpu_wddm_live_deficit(true, NULL, &status, &fresh);
+    assert(!fresh && dxcore_local_queries == 1);
+}
+
+static void test_release_in_flight_blocks_publication(void) {
+    bool fresh;
+
+    reset();
+    InterlockedIncrement64(&device._releases_started);
+    aimdo_xpu_owner_live_deficit(true, NULL, NULL, &fresh);
+    assert(!fresh && dxcore_local_queries == 2);
+    assert(device._wddm_published_generation == 0);
+    InterlockedIncrement64(&device._releases_finished);
+
+    assert(aimdo_xpu_owner_live_deficit(true, NULL, NULL, &fresh) == 64 * MIB);
+    assert(fresh && dxcore_local_queries == 3);
+}
+
+static void test_release_counters_preserve_saturating_debit(void) {
+    reset();
+    aimdo_subtract_vram_usage(2 * 1024 * MIB, true);
+    aimdo_subtract_vram_usage(MIB, true);
+    aimdo_subtract_vram_usage(0, true);
+    assert(total_vram_usage == 0);
+    assert(device._releases_finished == 2 && device._releases_started == 2);
+}
+
 int main(void) {
     test_release_during_sample();
     test_superseded_sample_uses_published_budget();
     test_incomplete_dxcore_tries_dxgi();
+    test_owner_rechecks_changed_accounting(true);
+    test_owner_rechecks_changed_accounting(false);
+    test_only_advisory_owner_retries_once();
+    test_release_in_flight_blocks_publication();
+    test_release_counters_preserve_saturating_debit();
     puts("PASSED Windows WDDM budget sampling tests");
     return 0;
 }

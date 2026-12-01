@@ -40,6 +40,9 @@ typedef struct AimdoContext {
     /* Independent maximums published by allocation/copy callbacks. */
     int64_t _vbar_reclaim_advisory;
     int64_t _vbar_reclaim_floor;
+    /* Count both ends of each debit so sampling can detect overlap. */
+    volatile LONG64 _releases_started;
+    volatile LONG64 _releases_finished;
     uint64_t _wddm_poll_generation;
     uint64_t _wddm_published_generation;
     const char *_wddm_budget_method;

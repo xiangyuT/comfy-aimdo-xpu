@@ -387,9 +387,9 @@ static bool sample_budget_deficit(uint64_t recorded_usage, ssize_t reserve,
 }
 
 #if defined(AIMDO_XPU)
-ssize_t aimdo_xpu_wddm_live_deficit(bool force, const char **method,
-                                    const char **sample_status,
-                                    bool *fresh_budget)
+static ssize_t wddm_live_deficit_once(bool force, const char **method,
+                                       const char **sample_status,
+                                       bool *fresh_budget, bool *usage_changed)
 {
     const ssize_t reserve = (ssize_t)get_simple_vram_headroom();
     uint64_t now;
@@ -399,6 +399,7 @@ ssize_t aimdo_xpu_wddm_live_deficit(bool force, const char **method,
     const char *uncertain_method = NULL;
     const char *status = "cached";
     bool reliable = false;
+    bool ledger_changed = false;
 
     AcquireSRWLockExclusive(&wddm_budget_lock);
     now = GET_TICK();
@@ -406,6 +407,11 @@ ssize_t aimdo_xpu_wddm_live_deficit(bool force, const char **method,
         now - wddm_timestamp_last_check >= 2000) {
         wddm_timestamp_last_check = now;
         generation = ++g_devctx->_wddm_poll_generation;
+        /* Read the release counters outside the interval delimited by the
+         * byte reads. A release may be offset by an equal allocation or
+         * may still be in flight when the query returns. */
+        const LONG64 finished_before = InterlockedCompareExchange64(
+            &g_devctx->_releases_finished, 0, 0);
         const uint64_t sampled_usage = total_vram_usage;
         uint64_t nonlocal_baseline = wddm_nonlocal_usage_baseline;
         bool nonlocal_baseline_valid = g_devctx->_wddm_nonlocal_baseline_valid;
@@ -418,16 +424,20 @@ ssize_t aimdo_xpu_wddm_live_deficit(bool force, const char **method,
             &sampled_deficit, &sampled_method);
         AcquireSRWLockExclusive(&wddm_budget_lock);
         recorded_usage = total_vram_usage;
+        const LONG64 started_after = InterlockedCompareExchange64(
+            &g_devctx->_releases_started, 0, 0);
 
         if (generation < g_devctx->_wddm_published_generation) {
             /* Use the newer published snapshot for this decision as well. */
             status = "superseded";
             reliable = g_devctx->_wddm_budget_reliable;
-        } else if (recorded_usage != sampled_usage) {
+        } else if (recorded_usage != sampled_usage ||
+                   finished_before != started_after) {
             /* WDDM may already reflect this release. Keep the raw deficit
              * without subtracting the release again. Refresh on the next
              * call before pairing a sample with an AIMDO ledger baseline. */
             status = "usage_changed";
+            ledger_changed = true;
             uncertain_deficit = sampled_deficit +
                 (recorded_usage > sampled_usage
                     ? (ssize_t)(recorded_usage - sampled_usage) : 0);
@@ -478,7 +488,32 @@ ssize_t aimdo_xpu_wddm_live_deficit(bool force, const char **method,
     if (fresh_budget) {
         *fresh_budget = reliable;
     }
+    if (usage_changed) {
+        *usage_changed = ledger_changed;
+    }
     return MAX(simple, sampled) + (ssize_t)extra_vram_headroom;
+}
+
+ssize_t aimdo_xpu_wddm_live_deficit(bool force, const char **method,
+                                    const char **sample_status,
+                                    bool *fresh_budget) {
+    return wddm_live_deficit_once(force, method, sample_status, fresh_budget, NULL);
+}
+
+ssize_t aimdo_xpu_owner_live_deficit(bool advisory, const char **method,
+                                     const char **sample_status,
+                                     bool *fresh_budget) {
+    bool usage_changed;
+    ssize_t live = wddm_live_deficit_once(
+        advisory, method, sample_status, fresh_budget, &usage_changed);
+
+    if (advisory && usage_changed) {
+        log(DEBUG, "%s: device=%d rechecking WDDM budget after ledger change\n",
+            __func__, g_devctx->_device_id);
+        live = wddm_live_deficit_once(
+            true, method, sample_status, fresh_budget, NULL);
+    }
+    return live;
 }
 #else
 bool poll_budget_deficit(const char **prevailing_deficit_method)
