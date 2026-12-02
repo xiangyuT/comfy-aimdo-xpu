@@ -111,7 +111,7 @@ static inline void account_alloc(CUdeviceptr ptr, size_t size) {
     SizeEntry *entry;
 
     allocations_lock();
-    total_vram_usage += accounted_alloc_size(size);
+    aimdo_add_vram_usage((int64_t)accounted_alloc_size(size));
 
     entry = (SizeEntry *)malloc(sizeof(*entry));
     if (entry) {
@@ -137,7 +137,7 @@ static inline void account_free(CUdeviceptr ptr, CUstream hStream) {
             *prev = entry->next;
 
             log(VVERBOSE, "Freed: ptr=0x%llx, size=%zuk, stream=%p\n", ptr, entry->size / K, hStream);
-            total_vram_usage -= accounted_alloc_size(entry->size);
+            aimdo_add_vram_usage(-(int64_t)accounted_alloc_size(entry->size));
 
             allocations_unlock();
             free(entry);

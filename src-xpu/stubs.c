@@ -36,7 +36,7 @@ int aimdo_xpu_current_device(void) {
 }
 
 uint64_t aimdo_xpu_recorded_usage(void) {
-    return g_devctx ? g_devctx->_total_vram_usage : 0;
+    return g_devctx ? total_vram_usage : 0;
 }
 
 bool aimdo_xpu_sample_pressure(int device, size_t size) {
@@ -44,14 +44,10 @@ bool aimdo_xpu_sample_pressure(int device, size_t size) {
         return false;
     }
 #if defined(_WIN32) || defined(_WIN64)
-    const char *deficit_method = "unknown";
-
     /* Read-only. Safe to call while the driver is servicing an allocation,
      * unlike reclaim, which mutates Level Zero physical memory. */
-    if (size >= (size_t)1 << 30) {
-        aimdo_wddm_force_poll();
-    }
-    poll_budget_deficit(&deficit_method);
+    (void)aimdo_xpu_wddm_live_deficit(size >= ((size_t)1 << 30),
+                                     NULL, NULL, NULL);
 #else
     (void)size;
 #endif
@@ -72,8 +68,10 @@ bool aimdo_xpu_prepare_allocation(int device, size_t size) {
     deficit = budget_deficit(size);
     log(VVERBOSE, "%s: device=%d size=%zuk recorded=%zuk deficit=%zdk\n", __func__,
         device, size / K, (size_t)total_vram_usage / K, deficit / (ssize_t)K);
-    if (deficit > 0) {
+    if (size) {
         vbars_request_reclaim(deficit);
+    } else {
+        vbars_request_pressure_recheck(deficit);
     }
 #else
     if (!vbars_free_for_allocator(budget_deficit(size))) {
@@ -108,36 +106,41 @@ bool aimdo_xpu_allocation_deficit(int device, size_t size, int64_t *deficit) {
     return true;
 }
 
-bool aimdo_xpu_evict_for_allocation(int device, int64_t deficit) {
+#if defined(_WIN32) || defined(_WIN64)
+bool aimdo_xpu_defer_allocation_reclaim(int device, int64_t deficit,
+                                       bool recheck_budget) {
     if (!set_devctx_for_device(device)) {
         return false;
     }
-    if (deficit > 0) {
-#if defined(_WIN32) || defined(_WIN64)
-        /* The UR hook is above the driver call but remains inside the native
-         * allocation stack.  Publish the shortage and let WDDM place this
-         * request; the next VBAR fault drains it outside allocator locks. */
+    if (recheck_budget) {
+        vbars_request_pressure_recheck((ssize_t)deficit);
+    } else {
         vbars_request_reclaim((ssize_t)deficit);
-#else
-        if (!vbars_free_for_allocator((ssize_t)deficit)) {
-        return false;
-    }
-#endif
     }
     return true;
 }
+#else
+bool aimdo_xpu_evict_for_allocation(int device, int64_t deficit) {
+    return set_devctx_for_device(device) &&
+           (deficit <= 0 || vbars_free_for_allocator((ssize_t)deficit));
+}
+#endif
 
 bool aimdo_xpu_account_allocation(int device, int64_t delta) {
     if (!set_devctx_for_device(device)) {
         return false;
     }
     if (delta >= 0) {
-        total_vram_usage += (uint64_t)delta;
+        aimdo_add_vram_usage(delta);
     } else {
-        uint64_t released = (uint64_t)(-delta);
+        uint64_t released = 0 - (uint64_t)delta;
+#if defined(_WIN32) || defined(_WIN64)
+        aimdo_subtract_vram_usage(released, true);
+#else
         total_vram_usage = released < total_vram_usage
             ? total_vram_usage - released
             : 0;
+#endif
     }
     return true;
 }

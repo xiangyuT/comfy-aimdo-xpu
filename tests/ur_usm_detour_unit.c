@@ -13,6 +13,8 @@
  * comparison is reproducible rather than asserted.
  */
 
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 
 #define AIMDO_XPU_TESTING 1
@@ -20,9 +22,12 @@
 /* Scripted AIMDO side. Declared before the hook source so its extern
  * declarations match, and defined after it so the hook sees prototypes only. */
 static long long g_script_deficit;
-static long long g_evicted_bytes;
+static int64_t g_advisory;
+static int64_t g_reclaim_floor;
+static int64_t g_consumed_in_driver;
 static long long g_accounted_bytes;
 static int g_evict_calls;
+static bool g_consume_in_driver;
 static int g_real_alloc_calls;
 static int g_real_free_calls;
 static int g_fail_next_real_alloc;
@@ -57,9 +62,13 @@ bool aimdo_xpu_allocation_deficit(int device, size_t size, int64_t *deficit) {
     return true;
 }
 
-bool aimdo_xpu_evict_for_allocation(int device, int64_t deficit) {
+bool aimdo_xpu_defer_allocation_reclaim(int device, int64_t deficit,
+                                       bool recheck_budget) {
     (void)device;
-    g_evicted_bytes += deficit;
+    int64_t *pending = recheck_budget ? &g_advisory : &g_reclaim_floor;
+    if (deficit > *pending) {
+        *pending = deficit;
+    }
     ++g_evict_calls;
     return true;
 }
@@ -87,6 +96,10 @@ static ur_result_t __cdecl fake_alloc(ur_context_handle_t context,
     (void)pool;
     ++g_real_alloc_calls;
     g_accounting_active_in_real_alloc = aimdo_xpu_ur_accounting_active() ? 1 : 0;
+    if (g_consume_in_driver) {
+        g_consumed_in_driver = g_advisory;
+        g_advisory = 0;
+    }
     if (g_fail_next_real_alloc) {
         g_fail_next_real_alloc = 0;
         if (pointer) {
@@ -121,7 +134,10 @@ static ur_result_t __cdecl fake_native_handle(ur_device_handle_t device,
 
 static void reset(void) {
     g_script_deficit = 0;
-    g_evicted_bytes = 0;
+    g_advisory = 0;
+    g_reclaim_floor = 0;
+    g_consumed_in_driver = 0;
+    g_consume_in_driver = false;
     g_accounted_bytes = 0;
     g_evict_calls = 0;
     g_real_alloc_calls = 0;
@@ -182,8 +198,9 @@ static void test_torch_request_fails_then_retry_evicts(void) {
           UR_RESULT_SUCCESS);
     CHECK(pointer != NULL);
     CHECK(g_real_alloc_calls == 1);
-    CHECK(g_evict_calls == 1);
-    CHECK(g_evicted_bytes == 4096);
+    CHECK(g_evict_calls == 2);
+    CHECK(g_advisory == 4096);
+    CHECK(g_reclaim_floor == 0);
     CHECK(g_stats[kRetryEvictionCalls] == 1);
 }
 
@@ -195,15 +212,19 @@ static void test_direct_request_evicts_without_failing(void) {
     reset();
     InterlockedExchange(&g_test_request_kind, kTestRequestDirect);
     g_script_deficit = 2048;
+    g_consume_in_driver = true;
 
     CHECK(aimdo_urUSMDeviceAlloc(NULL, NULL, NULL, NULL, 4096, &pointer) ==
           UR_RESULT_SUCCESS);
     CHECK(pointer != NULL);
     CHECK(g_stats[kSyntheticOomCalls] == 0);
     CHECK(g_stats[kDirectPressureCalls] == 1);
-    CHECK(g_evict_calls == 1);
-    CHECK(g_evicted_bytes == 2048);
+    CHECK(g_evict_calls == 2);
+    CHECK(g_consumed_in_driver == 2048);
+    CHECK(g_advisory == 2048);
+    CHECK(g_reclaim_floor == 0);
     CHECK(g_real_alloc_calls == 1);
+    CHECK(g_accounted_bytes == 4096);
 }
 
 /* A retry must only match the request that was refused. A different size is a
@@ -443,7 +464,7 @@ static void test_no_refusal_when_torch_has_no_cache(void) {
           UR_RESULT_SUCCESS);
     CHECK(g_stats[kSyntheticOomCalls] == 0);
     CHECK(g_stats[kCacheLeverSkippedCalls] == 1);
-    CHECK(g_evict_calls == 1);
+    CHECK(g_evict_calls == 2);
 }
 
 /* A refusal that returns nothing proves the published figure was stale, and
@@ -506,6 +527,27 @@ static void test_ur_accounting_clears_on_runtime_oom(void) {
     CHECK(!aimdo_xpu_ur_accounting_active());
 }
 
+static void test_runtime_oom_retry_keeps_floor_with_recovered_budget(void) {
+    void *pointer = NULL;
+
+    reset();
+    InterlockedExchange(&g_test_request_kind, kTestRequestTorchNative);
+    g_fail_next_real_alloc = 1;
+
+    CHECK(aimdo_urUSMDeviceAlloc(NULL, NULL, NULL, NULL, 8192, &pointer) ==
+          UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY);
+    CHECK(g_stats[kRuntimeOomCalls] == 1);
+    CHECK(g_stats[kSyntheticOomCalls] == 0);
+    CHECK(g_accounted_bytes == 0);
+
+    CHECK(aimdo_urUSMDeviceAlloc(NULL, NULL, NULL, NULL, 8192, &pointer) ==
+          UR_RESULT_SUCCESS);
+    CHECK(g_evict_calls == 1);
+    CHECK(g_reclaim_floor == 8192);
+    CHECK(g_advisory == 0);
+    CHECK(g_accounted_bytes == 8192);
+}
+
 int main(void) {
     test_within_budget_passes_through();
     test_torch_request_fails_then_retry_evicts();
@@ -518,6 +560,7 @@ int main(void) {
     test_stale_cache_estimate_is_corrected();
     test_publishing_rearms_the_mechanism();
     test_ur_accounting_clears_on_runtime_oom();
+    test_runtime_oom_retry_keeps_floor_with_recovered_budget();
     benchmark_classification();
 
     if (g_failures) {

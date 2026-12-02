@@ -49,6 +49,12 @@ def test_graph_stubs_preserve_windows_fallback_without_shadowing_linux_core(tmp_
     root = Path(__file__).parents[1]
     # Exercise Windows preprocessing on the host; this is not a Windows build.
     (tmp_path / "BaseTsd.h").write_text("typedef __PTRDIFF_TYPE__ SSIZE_T;\n")
+    (tmp_path / "windows.h").write_text(
+        "typedef long long LONG64;\n"
+        "LONG64 InterlockedAdd64(volatile LONG64 *, LONG64);\n"
+        "LONG64 InterlockedCompareExchange64(volatile LONG64 *, LONG64, LONG64);\n"
+        "LONG64 InterlockedIncrement64(volatile LONG64 *);\n"
+    )
     command = [compiler, "-std=c11", "-DAIMDO_XPU", "-ffunction-sections", "-fdata-sections",
                "-I" + str(tmp_path), "-I" + str(root / "src")]
     if platform_macro:

@@ -1,4 +1,22 @@
 from pathlib import Path
+import shutil
+import subprocess
+
+import pytest
+
+
+def test_windows_deferred_reclaim_policy(tmp_path):
+    compiler = shutil.which("cc")
+    if compiler is None:
+        pytest.skip("requires a C compiler that accepts C11 flags")
+    source = Path(__file__).with_name("windows_vbar_reclaim_unit.c")
+    executable = tmp_path / "windows_vbar_reclaim_unit"
+    subprocess.run(
+        [compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", str(source),
+         "-o", str(executable)],
+        check=True,
+    )
+    subprocess.run([str(executable)], check=True)
 
 
 def test_windows_xpu_build_includes_storage_probe():
@@ -28,10 +46,10 @@ def test_wddm_pressure_uses_current_usage_as_sampled_baseline():
     # settle a fixed 0.77-0.78 GiB above target, which is the untracked
     # SYCL/oneDNN/driver share.
     assert (
-        "deficit_sync = (ssize_t)effective_usage + wddm_headroom - "
+        "*sampled_deficit = (ssize_t)effective_usage + wddm_headroom - "
         "(ssize_t)effective_budget;"
     ) in normalized
-    assert "simple_vram_headroom > wddm_headroom" in normalized
+    assert "MAX(reserve, (ssize_t)WDDM_BUDGET_HEADROOM)" in normalized
     assert "total_vram_usage + WDDM_BUDGET_HEADROOM" not in source
 
 
@@ -41,7 +59,8 @@ def test_xpu_pressure_accounts_for_wddm_nonlocal_fallback():
     ).read_text(encoding="utf-8")
 
     assert "DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL" in source
-    assert "nonlocal_info.CurrentUsage -" in source
+    assert "nonlocal_excess = wddm_nonlocal_excess(" in source
+    assert "return usage > *baseline ? usage - *baseline : 0;" in source
     assert "nonlocal_excess > WDDM_BUDGET_HEADROOM" in source
     assert '"WDDM non-local usage"' in source
 
@@ -51,7 +70,7 @@ def test_xpu_defers_vbar_mutation_out_of_the_allocation_path():
         Path(__file__).resolve().parents[1] / "src-xpu" / "stubs.c"
     ).read_text(encoding="utf-8")
 
-    assert "if (size >= (size_t)1 << 30)" in source
+    assert "aimdo_xpu_wddm_live_deficit(size >= ((size_t)1 << 30)," in source
     assert "aimdo_wddm_force_poll();" in source
     prepare = source.split("bool aimdo_xpu_prepare_allocation", 1)[1]
     windows_path = prepare.split(
@@ -61,14 +80,15 @@ def test_xpu_defers_vbar_mutation_out_of_the_allocation_path():
     # runs under the allocator/UMF stack. It can publish pressure, but actual
     # Level Zero unmap must happen at a model-owner boundary.
     assert "vbars_request_reclaim(deficit);" in windows_path
+    assert "vbars_request_pressure_recheck(deficit);" in windows_path
     assert "vbars_free_retired" not in windows_path
     assert "vbars_free(" not in windows_path
     assert "cuCtxSynchronize" not in windows_path
 
     retry = source.split("bool aimdo_xpu_retry_allocation", 1)[1]
     retry = retry.split("bool aimdo_xpu_allocation_deficit", 1)[0]
-    evict = source.split("bool aimdo_xpu_evict_for_allocation", 1)[1]
-    evict = evict.split("bool aimdo_xpu_account_allocation", 1)[0]
+    evict = source.split("bool aimdo_xpu_defer_allocation_reclaim", 1)[1]
+    evict = evict.split("#else", 1)[0]
     for allocation_path in (retry, evict):
         assert "vbars_request_reclaim" in allocation_path
         assert "vbars_free_retired" not in allocation_path
@@ -110,9 +130,9 @@ def test_windows_owner_boundary_consumes_deferred_reclaim():
     source = (root / "src" / "model-vbar.c").read_text(encoding="utf-8")
     header = (root / "src" / "control.h").read_text(encoding="utf-8")
 
-    assert "int64_t _vbar_reclaim_requested;" in header
-    assert "void vbars_request_reclaim(ssize_t size)" in source
-    request = source.split("void vbars_request_reclaim(ssize_t size)", 1)[1]
+    assert "int64_t _vbar_reclaim_advisory;" in header
+    assert "int64_t _vbar_reclaim_floor;" in header
+    request = source.split("static void vbars_publish_reclaim", 1)[1]
     request = request.split("\n}\n", 1)[0]
     assert "InterlockedCompareExchange64" in request
     assert "vbars_free_retired" not in request
@@ -120,17 +140,39 @@ def test_windows_owner_boundary_consumes_deferred_reclaim():
 
     fault = source.split("int vbar_fault(void *devctx", 1)[1]
     fault = fault.split("\n}\n", 1)[0]
-    assert "vbars_reclaim_at_owner_boundary(budget_deficit(0));" in fault
+    assert "if (vbar_async_reclaim_enabled())" in fault
+    assert "vbars_reclaim_at_owner_boundary(0, NULL, true);" in fault
     assert fault.index("vbars_reclaim_at_owner_boundary") < fault.index(
         "vbar_state_lock();"
     )
 
     prepare = source.split("void vbars_prepare_allocation", 1)[1]
     prepare = prepare.split("void vbar_prioritize", 1)[0]
-    assert "vbars_take_reclaim_request();" in prepare
-    assert "vbars_free_synchronized_except(reclaim, (ModelVBAR *)vbar);" in prepare
-    assert "vbars_free_retired_except(reclaim, (ModelVBAR *)vbar);" in prepare
-    assert "if (vbar_async_reclaim_enabled())" in prepare
+    assert "vbars_reclaim_at_owner_boundary((size_t)size, (ModelVBAR *)vbar," in prepare
+    assert "vbar_async_reclaim_enabled());" in prepare
+    boundary = source.split("static void vbars_reclaim_at_owner_boundary", 1)[1]
+    boundary = boundary.split("\n}\n", 1)[0]
+    assert boundary.count("InterlockedExchange64(") == 2
+    assert boundary.rindex("InterlockedExchange64(") < boundary.index(
+        "aimdo_xpu_owner_live_deficit("
+    )
+    assert "advisory > 0, &method, &sample_status, &fresh_budget" in boundary
+    assert "vbars_free_synchronized_except(target, preserved)" in boundary
+    assert "vbars_free_retired_except(target, preserved)" in boundary
+
+
+def test_windows_budget_refresh_queries_outside_snapshot_lock():
+    source = (
+        Path(__file__).resolve().parents[1] / "src-win" / "shmem-detect.c"
+    ).read_text(encoding="utf-8")
+    refresh = source.split("static ssize_t wddm_live_deficit_once", 1)[1]
+    refresh = refresh.split("\n}\n", 1)[0]
+    search_start = refresh.index("ReleaseSRWLockExclusive")
+    sample = refresh.index("sample_budget_deficit(")
+    next_lock = refresh.index("AcquireSRWLockExclusive", search_start)
+    assert search_start < sample < next_lock
+    assert "generation < g_devctx->_wddm_published_generation" in refresh
+    assert "budget_queried && nonlocal_queried && nonlocal_baseline_available" in source
 
 
 def test_windows_model_boundary_applies_deferred_native_pressure():
@@ -193,16 +235,6 @@ def test_windows_speculative_reclaim_preserves_active_vbar():
         "void vbars_prepare_allocation(void *devctx, void *vbar, "
         "uint64_t size)"
     ) in normalized
-    assert "reclaim = budget_deficit((size_t)size);" in normalized
-    assert (
-        "(void)vbars_free_synchronized_except(reclaim, (ModelVBAR *)vbar);"
-        in normalized
-    )
-    assert (
-        "(void)vbars_free_retired_except(reclaim, (ModelVBAR *)vbar);"
-        in normalized
-    )
-
     prepare = source.split("void vbars_prepare_allocation", 1)[1]
     prepare = prepare.split("\n}\n", 1)[0]
     assert "one_time_setup();" not in prepare
@@ -480,7 +512,7 @@ def test_windows_unmap_release_failure_keeps_metadata_truthful():
     map_new = map_new.split("static inline int mod1", 1)[0]
     assert "if (rp->handle)" in map_new
     assert "VBAR_MAPPING_UNKNOWN" in map_new
-    assert "total_vram_usage += VBAR_PAGE_SIZE;" in map_new
+    assert "aimdo_add_vram_usage(VBAR_PAGE_SIZE);" in map_new
 
 
 def test_windows_retirement_is_per_queue_and_fence_submissions_are_batched():

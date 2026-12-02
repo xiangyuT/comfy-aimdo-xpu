@@ -46,6 +46,10 @@ bool cuda_budget_deficit(const char **prevailing_deficit_method);
 #define SHARED_EXPORT __declspec(dllexport)
 
 #include <BaseTsd.h>
+#if defined(AIMDO_XPU)
+#include <windows.h>
+#include "windows-vbar-reclaim.h"
+#endif
 
 typedef SSIZE_T ssize_t;
 
@@ -53,7 +57,18 @@ typedef SSIZE_T ssize_t;
 bool aimdo_wddm_init(CUdevice dev);
 void aimdo_wddm_cleanup();
 void aimdo_wddm_force_poll(void);
+#if defined(AIMDO_XPU)
+ssize_t aimdo_xpu_wddm_live_deficit(bool force, const char **method,
+                                    const char **sample_status,
+                                    bool *fresh_budget);
+ssize_t aimdo_xpu_owner_live_deficit(bool advisory, const char **method,
+                                     const char **sample_status,
+                                     bool *fresh_budget);
+SHARED_EXPORT
+int64_t get_simple_vram_headroom(void);
+#else
 bool poll_budget_deficit(const char **prevailing_deficit_method);
+#endif
 /* cuda-detour.c */
 bool aimdo_setup_hooks();
 void aimdo_teardown_hooks();
@@ -78,6 +93,49 @@ static inline bool poll_budget_deficit(const char **prevailing_deficit_method) {
 void *aimdo_find_loaded_module(const char *const *libraries, size_t library_count);
 
 #include "control.h"
+
+#if defined(AIMDO_XPU) && (defined(_WIN32) || defined(_WIN64))
+static inline uint64_t aimdo_recorded_vram_usage(void) {
+    return (uint64_t)InterlockedCompareExchange64(
+        (volatile LONG64 *)&g_devctx->_total_vram_usage, 0, 0);
+}
+static inline void aimdo_subtract_vram_usage(uint64_t bytes, bool saturate) {
+    volatile LONG64 *usage = (volatile LONG64 *)&g_devctx->_total_vram_usage;
+
+    if (!bytes) {
+        return;
+    }
+    InterlockedIncrement64(&g_devctx->_releases_started);
+    if (saturate) {
+        uint64_t current = aimdo_recorded_vram_usage();
+
+        for (;;) {
+            uint64_t remaining = bytes < current ? current - bytes : 0;
+            uint64_t observed = (uint64_t)InterlockedCompareExchange64(
+                usage, (LONG64)remaining, (LONG64)current);
+
+            if (observed == current) {
+                break;
+            }
+            current = observed;
+        }
+    } else {
+        InterlockedAdd64(usage, (LONG64)(0 - bytes));
+    }
+    InterlockedIncrement64(&g_devctx->_releases_finished);
+}
+static inline void aimdo_add_vram_usage(int64_t delta) {
+    if (delta < 0) {
+        aimdo_subtract_vram_usage(0 - (uint64_t)delta, false);
+    } else {
+        InterlockedAdd64((volatile LONG64 *)&g_devctx->_total_vram_usage, delta);
+    }
+}
+#define total_vram_usage (aimdo_recorded_vram_usage())
+#else
+#define total_vram_usage (g_devctx->_total_vram_usage)
+#define aimdo_add_vram_usage(delta) ((void)(total_vram_usage += (uint64_t)(delta)))
+#endif
 
 #define cuInit                      g_cuda.p_cuInit
 #define cuGetErrorString            g_cuda.p_cuGetErrorString
@@ -145,6 +203,17 @@ void aimdo_log(int level, const char *file, int line, const char *format, ...);
 extern int64_t simple_vram_headroom;
 
 static inline ssize_t budget_deficit(size_t size) {
+#if defined(AIMDO_XPU) && (defined(_WIN32) || defined(_WIN64))
+    const char *method;
+    ssize_t deficit = (ssize_t)budget_with_growth(
+        aimdo_xpu_wddm_live_deficit(false, &method, NULL, NULL), size);
+    if (deficit > 0) {
+        log(DEBUG, "%s: Prevailing Method: %s Deficit: %zu Extra Headroom: %zu Alloc Size %zu\n",
+            __func__, method, (size_t)deficit / M, (size_t)extra_vram_headroom / M,
+            size / M);
+    }
+    return deficit;
+#else
     ssize_t deficit_simple, deficit_delta;
     ssize_t deficit;
     const char *prevailing_deficit_method = "unknown";
@@ -161,6 +230,7 @@ static inline ssize_t budget_deficit(size_t size) {
             (size_t)deficit / M, (size_t)extra_vram_headroom / M, size / M);
     }
     return deficit;
+#endif
 }
 
 static inline int check_cu_impl(CUresult res, const char *label, int oom_level, int error_level) {
@@ -205,7 +275,7 @@ static inline CUresult three_stooges(CUdeviceptr vaddr, size_t size, int device,
     if (!CHECK_CU_ERROR(err = cuMemSetAccess(vaddr, size, &accessDesc, 1))) {
         goto fail_access;
     }
-    total_vram_usage += size;
+    aimdo_add_vram_usage((int64_t)size);
 
     *handle = h;
     return CUDA_SUCCESS;
@@ -246,6 +316,7 @@ size_t aimdo_xpu_retire_snapshot(uint64_t *completed, size_t count,
 size_t vbars_free_retired(ssize_t size);
 size_t vbars_free_all_retired(void);
 void vbars_request_reclaim(ssize_t size);
+void vbars_request_pressure_recheck(ssize_t size);
 SHARED_EXPORT
 bool vbar_unpin_stream(void *devctx, void *vbar, uint64_t offset, uint64_t size,
                        uint64_t stream);

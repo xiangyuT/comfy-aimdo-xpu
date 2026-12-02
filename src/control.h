@@ -36,10 +36,19 @@ typedef struct AimdoContext {
     uint64_t _extra_vram_headroom;
     uint64_t _malloc_async_clamp;
     uint64_t _total_vram_usage;
-    /* Windows XPU allocation/copy callbacks cannot safely unmap VBAR pages
-     * from inside the runtime call stack.  They publish the largest observed
-     * shortage here; the model owner consumes it at the next VBAR boundary. */
-    int64_t _vbar_reclaim_requested;
+#if defined(AIMDO_XPU) && (defined(_WIN32) || defined(_WIN64))
+    /* Independent maximums published by allocation/copy callbacks. */
+    int64_t _vbar_reclaim_advisory;
+    int64_t _vbar_reclaim_floor;
+    /* Count both ends of each debit so sampling can detect overlap. */
+    volatile LONG64 _releases_started;
+    volatile LONG64 _releases_finished;
+    uint64_t _wddm_poll_generation;
+    uint64_t _wddm_published_generation;
+    const char *_wddm_budget_method;
+    bool _wddm_budget_reliable;
+    bool _wddm_nonlocal_baseline_valid;
+#endif
     uint64_t _total_vram_last_check;
     ssize_t _deficit_sync;
     uint64_t _control_timestamp_last_check;
@@ -84,8 +93,6 @@ bool set_devctx_for_current_cuda_device(void);
 #define integrated_ram_headroom     (g_devctx->_integrated_ram_headroom)
 #define extra_vram_headroom         (g_devctx->_extra_vram_headroom)
 #define malloc_async_clamp          (g_devctx->_malloc_async_clamp)
-#define total_vram_usage            (g_devctx->_total_vram_usage)
-#define vbar_reclaim_requested      (g_devctx->_vbar_reclaim_requested)
 #define total_vram_last_check       (g_devctx->_total_vram_last_check)
 #define deficit_sync                (g_devctx->_deficit_sync)
 #define highest_priority_p          (*(ModelVBAR **)&g_devctx->_highest_priority)

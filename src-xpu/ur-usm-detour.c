@@ -85,7 +85,8 @@ extern void aimdo_log(
     int level, const char *file, int line, const char *format, ...);
 extern bool aimdo_xpu_allocation_deficit(int device, size_t size,
                                          int64_t *deficit);
-extern bool aimdo_xpu_evict_for_allocation(int device, int64_t deficit);
+extern bool aimdo_xpu_defer_allocation_reclaim(int device, int64_t deficit,
+                                              bool recheck_budget);
 extern bool aimdo_xpu_account_allocation(int device, int64_t delta);
 extern int xpu_device_from_native_handle(uintptr_t native_handle);
 
@@ -474,7 +475,7 @@ static bool is_oom(ur_result_t result) {
 static ur_result_t allocate_and_account(
     ur_context_handle_t context, ur_device_handle_t device,
     const ur_usm_desc_t *description, ur_usm_pool_handle_t pool, size_t size,
-    void **pointer, int aimdo_device) {
+    void **pointer, int aimdo_device, int64_t advisory) {
     ur_result_t result;
 
     /* Nested Level Zero hooks observe the underlying zeMemAllocDevice on this
@@ -502,6 +503,11 @@ static ur_result_t allocate_and_account(
         return result;
     }
     aimdo_xpu_account_allocation(aimdo_device, (int64_t)size);
+    /* An owner may have sampled the earlier hint while this allocation was
+     * still in the driver. Publish it again with growth now in the ledger. */
+    if (advisory > 0) {
+        aimdo_xpu_defer_allocation_reclaim(aimdo_device, advisory, true);
+    }
     stat_add(kTrackedAllocCalls, 1);
     stat_add(kTrackedAllocBytes, (LONG64)size);
     return result;
@@ -576,12 +582,14 @@ static ur_result_t aimdo_urUSMDeviceAlloc_body(
             eviction = (int64_t)size;
         }
         if (eviction > 0) {
-            aimdo_xpu_evict_for_allocation(aimdo_device, eviction);
+            aimdo_xpu_defer_allocation_reclaim(
+                aimdo_device, eviction, reason == kRetryBudgetDeficit);
             stat_add(kRetryEvictionCalls, 1);
             stat_add(kRetryEvictionBytes, eviction);
         }
         result = allocate_and_account(context, device, description, pool, size,
-                                      pointer, aimdo_device);
+                                      pointer, aimdo_device,
+                                      reason == kRetryBudgetDeficit ? eviction : 0);
         LeaveCriticalSection(&g_hook_lock);
         return result;
     }
@@ -616,7 +624,7 @@ static ur_result_t aimdo_urUSMDeviceAlloc_body(
         /* Either not a PyTorch segment request, or PyTorch has no cache to
          * surrender. Windows records this for its next owner-side VBAR
          * boundary; Linux evicts directly. */
-        if (!aimdo_xpu_evict_for_allocation(aimdo_device, deficit)) {
+        if (!aimdo_xpu_defer_allocation_reclaim(aimdo_device, deficit, true)) {
             if (pointer) {
                 *pointer = NULL;
             }
@@ -628,7 +636,7 @@ static ur_result_t aimdo_urUSMDeviceAlloc_body(
     }
 
     result = allocate_and_account(context, device, description, pool, size,
-                                  pointer, aimdo_device);
+                                  pointer, aimdo_device, deficit);
     if (is_oom(result)) {
         if (!caller_classified) {
             torch_native_request = is_torch_native_segment_request();
